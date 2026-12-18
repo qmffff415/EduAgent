@@ -1,59 +1,44 @@
 """本地 WSL vLLM (OpenAI 兼容接口) 客户端封装。
 
 支持同步 / 异步调用、流式 / 非流式输出、Qwen3 思考模式开关以及健康检查。
-配置优先从项目根目录 `.env.local` 读取，未配置时回退到 CLIENT_GUIDE.md 默认值。
+配置直接复用 `backend.config.settings`。
 """
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, AsyncIterator, Iterator
 
 import httpx
-from dotenv import load_dotenv
 from openai import AsyncOpenAI, OpenAI
 
-_PROJECT_ROOT = Path(__file__).resolve().parent.parent
-_DEFAULT_ENV_FILE = _PROJECT_ROOT / ".env.local"
-
-
-def _parse_bool(value: str | None, default: bool) -> bool:
-    if value is None or value.strip() == "":
-        return default
-    return value.strip().lower() in {"1", "true", "yes", "on"}
+from backend.config import Settings, settings
 
 
 @dataclass(slots=True)
 class LLMConfig:
     """本地 vLLM 连接与推理默认配置。"""
 
-    base_url: str = "http://127.0.0.1:8000/v1"
-    api_key: str = "EMPTY"
-    model: str = "qwen3-4b-awq"
-    max_model_len: int = 4096
-    max_tokens: int = 1024
-    temperature: float = 0.6
-    enable_thinking: bool = True
+    base_url: str = settings.LLM_BASE_URL
+    api_key: str = settings.LLM_API_KEY
+    model: str = settings.LLM_MODEL
+    max_model_len: int = settings.LLM_MAX_MODEL_LEN
+    max_tokens: int = settings.LLM_MAX_TOKENS
+    temperature: float = settings.LLM_TEMPERATURE
+    enable_thinking: bool = settings.LLM_ENABLE_THINKING
     timeout: float = 60.0
 
     @classmethod
-    def from_env(cls, env_file: str | Path | None = _DEFAULT_ENV_FILE) -> LLMConfig:
-        """从环境变量（及 `.env.local`）加载配置。"""
-        if env_file is not None:
-            env_path = Path(env_file)
-            if env_path.is_file():
-                load_dotenv(env_path, override=True)
-
+    def from_settings(cls, cfg: Settings = settings) -> LLMConfig:
+        """从全局 Settings 实例构造 LLMConfig。"""
         return cls(
-            base_url=os.getenv("LLM_BASE_URL", "http://127.0.0.1:8000/v1").rstrip("/"),
-            api_key=os.getenv("LLM_API_KEY", "EMPTY") or "EMPTY",
-            model=os.getenv("LLM_MODEL", "qwen3-4b-awq"),
-            max_model_len=int(os.getenv("LLM_MAX_MODEL_LEN", "4096")),
-            max_tokens=int(os.getenv("LLM_MAX_TOKENS", "1024")),
-            temperature=float(os.getenv("LLM_TEMPERATURE", "0.6")),
-            enable_thinking=_parse_bool(os.getenv("LLM_ENABLE_THINKING"), True),
+            base_url=cfg.LLM_BASE_URL,
+            api_key=cfg.LLM_API_KEY,
+            model=cfg.LLM_MODEL,
+            max_model_len=cfg.LLM_MAX_MODEL_LEN,
+            max_tokens=cfg.LLM_MAX_TOKENS,
+            temperature=cfg.LLM_TEMPERATURE,
+            enable_thinking=cfg.LLM_ENABLE_THINKING,
         )
 
     @property
@@ -74,11 +59,36 @@ class LLMResponse:
     usage: dict[str, int] | None = None
 
 
+def _parse_response(resp: Any) -> LLMResponse:
+    """将 OpenAI ChatCompletion 响应统一转换为 LLMResponse。"""
+    choice = resp.choices[0]
+    msg = choice.message
+    return LLMResponse(
+        content=msg.content or "",
+        reasoning=getattr(msg, "reasoning", None),
+        model=resp.model,
+        finish_reason=choice.finish_reason,
+        usage=resp.usage.model_dump() if resp.usage else None,
+    )
+
+
+def _parse_stream_chunk(chunk: Any) -> dict[str, str | None] | None:
+    """提取流式 chunk 中的 content 与 reasoning 增量。"""
+    if not chunk.choices:
+        return None
+    delta = chunk.choices[0].delta
+    content = delta.content
+    reasoning = getattr(delta, "reasoning", None)
+    if not (content or reasoning):
+        return None
+    return {"content": content, "reasoning": reasoning}
+
+
 class LocalLLMClient:
     """本地 vLLM OpenAI 兼容客户端（同时支持同步与异步）。"""
 
     def __init__(self, config: LLMConfig | None = None) -> None:
-        self.config = config or LLMConfig.from_env()
+        self.config = config or LLMConfig.from_settings()
         self._sync_client: OpenAI | None = None
         self._async_client: AsyncOpenAI | None = None
 
@@ -132,32 +142,27 @@ class LocalLLMClient:
 
     def health_check(self, timeout: float = 5.0) -> bool:
         """检查 vLLM 服务 `/health` 端点是否返回 200。"""
-        url = f"{self.config.server_root_url}/health"
         try:
-            resp = httpx.get(url, timeout=timeout)
-            return resp.status_code == 200
+            return httpx.get(f"{self.config.server_root_url}/health", timeout=timeout).status_code == 200
         except httpx.HTTPError:
             return False
 
     async def ahealth_check(self, timeout: float = 5.0) -> bool:
         """异步检查 vLLM 服务 `/health` 端点是否返回 200。"""
-        url = f"{self.config.server_root_url}/health"
         try:
             async with httpx.AsyncClient(timeout=timeout) as client:
-                resp = await client.get(url)
+                resp = await client.get(f"{self.config.server_root_url}/health")
                 return resp.status_code == 200
         except httpx.HTTPError:
             return False
 
     def list_models(self) -> list[str]:
         """获取服务端当前加载的模型 ID 列表。"""
-        models = self.sync_client.models.list()
-        return [m.id for m in models.data]
+        return [m.id for m in self.sync_client.models.list().data]
 
     async def alist_models(self) -> list[str]:
         """异步获取服务端当前加载的模型 ID 列表。"""
-        models = await self.async_client.models.list()
-        return [m.id for m in models.data]
+        return [m.id for m in (await self.async_client.models.list()).data]
 
     def chat(
         self,
@@ -181,17 +186,7 @@ class LocalLLMClient:
             extra_body=extra_body,
             **kwargs,
         )
-        resp = self.sync_client.chat.completions.create(**req)
-        choice = resp.choices[0]
-        msg = choice.message
-        usage_dict = resp.usage.model_dump() if resp.usage else None
-        return LLMResponse(
-            content=msg.content or "",
-            reasoning=getattr(msg, "reasoning", None),
-            model=resp.model,
-            finish_reason=choice.finish_reason,
-            usage=usage_dict,
-        )
+        return _parse_response(self.sync_client.chat.completions.create(**req))
 
     async def achat(
         self,
@@ -215,17 +210,7 @@ class LocalLLMClient:
             extra_body=extra_body,
             **kwargs,
         )
-        resp = await self.async_client.chat.completions.create(**req)
-        choice = resp.choices[0]
-        msg = choice.message
-        usage_dict = resp.usage.model_dump() if resp.usage else None
-        return LLMResponse(
-            content=msg.content or "",
-            reasoning=getattr(msg, "reasoning", None),
-            model=resp.model,
-            finish_reason=choice.finish_reason,
-            usage=usage_dict,
-        )
+        return _parse_response(await self.async_client.chat.completions.create(**req))
 
     def stream_chat(
         self,
@@ -249,15 +234,9 @@ class LocalLLMClient:
             extra_body=extra_body,
             **kwargs,
         )
-        stream = self.sync_client.chat.completions.create(**req)
-        for chunk in stream:
-            if not chunk.choices:
-                continue
-            delta = chunk.choices[0].delta
-            content = delta.content
-            reasoning = getattr(delta, "reasoning", None)
-            if content or reasoning:
-                yield {"content": content, "reasoning": reasoning}
+        for chunk in self.sync_client.chat.completions.create(**req):
+            if parsed := _parse_stream_chunk(chunk):
+                yield parsed
 
     async def astream_chat(
         self,
@@ -283,13 +262,8 @@ class LocalLLMClient:
         )
         stream = await self.async_client.chat.completions.create(**req)
         async for chunk in stream:
-            if not chunk.choices:
-                continue
-            delta = chunk.choices[0].delta
-            content = delta.content
-            reasoning = getattr(delta, "reasoning", None)
-            if content or reasoning:
-                yield {"content": content, "reasoning": reasoning}
+            if parsed := _parse_stream_chunk(chunk):
+                yield parsed
 
     def ask(
         self,
@@ -335,13 +309,4 @@ if __name__ == "__main__":
         print("Models   :", client.list_models())
         res = client.ask("用一句话介绍什么是 vLLM。", enable_thinking=False, max_tokens=256)
         print("Response :", res.content)
-        print("\nStream   : ", end="")
-        for item in client.stream_chat(
-            [{"role": "user", "content": "1到10的和是多少？"}],
-            enable_thinking=False,
-            max_tokens=256,
-        ):
-            if item["content"]:
-                print(item["content"], end="", flush=True)
-        print()
     client.close()
