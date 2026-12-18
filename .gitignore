@@ -1,0 +1,42 @@
+# ===== 环境变量与密钥 =====
+.env
+.env.*
+!.env.example
+
+# ===== 本地模型权重 =====
+models/
+
+# ===== Python 缓存与虚拟环境 =====
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.Python
+build/
+dist/
+.venv/
+venv/
+env/
+
+# ===== 测试与缓存 =====
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# ===== 日志与临时文件 =====
+logs/
+*.log
+tmp/
+*.tmp
+
+# ===== IDE 与编辑器 =====
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# ===== 操作系统文件 =====
+.DS_Store
+Thumbs.db
